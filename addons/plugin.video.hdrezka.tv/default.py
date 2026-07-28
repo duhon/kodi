@@ -331,7 +331,7 @@ class HdrezkaTV:
                 helpers.set_item_subtitles(item, subtitles)
                 xbmcplugin.addDirectoryItem(self.handle, item_uri, item, False)
 
-    def select_translator(self, content, tv_show, post_id, url, idt, action):
+    def select_translator(self, content, tv_show, post_id, url, idt, action, is_refresh=False):
         div = common.parseDOM(content, 'ul', attrs={'id': 'translators-list'})
         if not div:
             return tv_show, idt, None
@@ -370,13 +370,12 @@ class HdrezkaTV:
         if len(ids) <= 1:
             return tv_show, idt, None
 
-        # remember the pick per title for this Kodi session, so returning to the
-        # episode list (Kodi rebuilds it when you stop playback) doesn't pop the
-        # translator dialog again
+        # On a refresh (Kodi rebuilds the list after you stop playback) reuse the
+        # earlier pick silently; on a fresh entry into the title always ask again.
         memo_key = f'hdrezka.translator.{url}'
         window = xbmcgui.Window(10000)
         remembered = window.getProperty(memo_key)
-        if remembered and remembered in ids:
+        if is_refresh and remembered and remembered in ids:
             index_ = ids.index(remembered)
         else:
             index_ = xbmcgui.Dialog().select(self.language(30006), titles)
@@ -415,6 +414,13 @@ class HdrezkaTV:
         return playlist, idt, subtitles
 
     def show(self, uri):
+        # Kodi rebuilds this same directory after you stop playback — in that case the
+        # current container path already equals this page, so we reuse the remembered
+        # translator. When entering the series afresh (from search/menu) the container
+        # is still the parent, so we ask again.
+        requested_url = sys.argv[0] + (sys.argv[2] if len(sys.argv) > 2 else '')
+        is_refresh = xbmc.getInfoLabel('Container.FolderPath') == requested_url
+
         response = self.make_response('GET', uri)
 
         content = common.parseDOM(response.text, "div", attrs={"class": "b-content__main"})[0]
@@ -440,7 +446,7 @@ class HdrezkaTV:
         tv_show = common.parseDOM(response.text, "div", attrs={"id": "simple-episodes-tabs"})
         if tv_show:
             # offer a translator choice (a modal pops up when there is more than one)
-            tv_show, idt, subtitles = self.select_translator(content, tv_show, post_id, uri, idt, "get_episodes")
+            tv_show, idt, subtitles = self.select_translator(content, tv_show, post_id, uri, idt, "get_episodes", is_refresh)
             # HDRezka serves episode items either as <a> or <li> tags depending on the show;
             # attrs are intentionally omitted since exact-match class filtering (e.g. via the
             # xbmc.helpers parseDOM) would drop the currently active episode, whose class has
@@ -477,7 +483,7 @@ class HdrezkaTV:
                 xbmcplugin.addDirectoryItem(self.handle, item_uri, item, True if self.quality == 'select' else False)
         else:
             content = [response.text]
-            content, idt, subtitles = self.select_translator(content[0], content, post_id, uri, idt, "get_movie")
+            content, idt, subtitles = self.select_translator(content[0], content, post_id, uri, idt, "get_movie", is_refresh)
             if subtitles is None:
                 # no translator was picked (single translator or failure) — use the
                 # streams already embedded in the page for the active translator
