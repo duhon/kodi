@@ -8,6 +8,7 @@ import re
 import sys
 import socket
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 import xbmc
 import xbmcaddon
@@ -20,6 +21,7 @@ from Translit import Translit
 import requests
 
 import actions
+import cache
 import helpers
 import router
 from voidboost import parse_streams
@@ -30,6 +32,11 @@ transliterate = Translit()
 socket.setdefaulttimeout(120)
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 6.2; WOW64; rv:40.0) Gecko/20100101 Firefox/40.0"
+
+# per-title metadata (description/ratings) is static — cache it for a week
+CACHE_TTL_INFO = 7 * 24 * 3600
+# how many item-info requests to run in parallel when a listing is first opened
+INFO_PREFETCH_WORKERS = 6
 
 
 class HdrezkaTV:
@@ -44,13 +51,16 @@ class HdrezkaTV:
         # settings
         self.use_transliteration = self.addon.getSettingBool('use_transliteration')
         self.quality = self.addon.getSetting('quality')
-        self.translator = self.addon.getSetting('translator')
         self.domain = self.addon.getSetting('domain')
         self.show_description = self.addon.getSettingBool('show_description')
 
-        self.url = self.addon.getSetting('dom_protocol') + '://' + self.domain
+        # HDRezka 301-redirects every http request to https; on a POST that redirect
+        # makes requests drop the body (POST->GET), which the site rejects with
+        # "Ошибка сети #1". Always talk https to avoid the body-dropping redirect.
+        self.url = 'https://' + self.domain
         self.proxies = self._load_proxy_settings()
         self.session = self._load_session()
+        self.cache = cache.create(self.id)
 
     def _load_session(self):
         session = requests.Session()
@@ -66,6 +76,10 @@ class HdrezkaTV:
                 self.addon.getSetting('cookies')
             )
 
+        # reuse a previously solved Anubis auth cookie (valid for ~30 days) so the
+        # PoW challenge isn't re-solved on every single request
+        helpers.apply_anubis_cookies(session, self.addon.getSetting('anubis_cookies'), self.domain)
+
         return session
 
     def _load_proxy_settings(self):
@@ -79,7 +93,29 @@ class HdrezkaTV:
         }
 
     def make_response(self, method, uri, params=None, data=None, cookies=None, headers=None, **kwargs):
-        return self.session.request(method, self.url + uri, params=params, data=data, headers=headers, cookies=cookies, **kwargs)
+        url = self.url + uri
+        response = self.session.request(method, url, params=params, data=data, headers=headers, cookies=cookies, **kwargs)
+        if helpers.is_anubis_challenge(response.text):
+            if helpers.solve_anubis(self.session, response.url, response.text):
+                self.addon.setSetting('anubis_cookies', helpers.dump_anubis_cookies(self.session.cookies))
+                response = self.session.request(method, url, params=params, data=data, headers=headers, cookies=cookies, **kwargs)
+        return response
+
+    def request_cdn_series(self, data, headers, attempts=3):
+        # Safety net: get_cdn_series can occasionally return success=false or drop the
+        # connection under load; a couple of retries smooth over such transient hiccups.
+        response = {}
+        for attempt in range(attempts):
+            try:
+                response = self.make_response('POST', "/ajax/get_cdn_series/", data=data, headers=headers).json()
+                if response.get('success'):
+                    return response
+                reason = response.get('message')
+            except Exception as ex:
+                reason = repr(ex)
+            helpers.log(f'get_cdn_series attempt {attempt + 1}/{attempts} failed: {reason}')
+            xbmc.sleep(800)
+        return response
 
     def main(self, action):
         params = router.parse_uri(action)
@@ -234,6 +270,7 @@ class HdrezkaTV:
 
         country_years = common.parseDOM(link_containers, "div")
 
+        self.prefetch_item_infos(post_ids)
         for i, name in enumerate(titles):
             info = self.get_item_additional_info(post_ids[i])
             title = helpers.built_title(name, country_years[i*2], **info)
@@ -295,27 +332,46 @@ class HdrezkaTV:
                 xbmcplugin.addDirectoryItem(self.handle, item_uri, item, False)
 
     def select_translator(self, content, tv_show, post_id, url, idt, action):
-        try:
-            div = common.parseDOM(content, 'ul', attrs={'id': 'translators-list'})[0]
-        except Exception as ex:
-            helpers.log(f'select_translator fault parse dom ex: {ex}')
+        div = common.parseDOM(content, 'ul', attrs={'id': 'translators-list'})
+        if not div:
             return tv_show, idt, None
-        titles = common.parseDOM(div, 'li', ret='title')
-        ids = common.parseDOM(div, 'li', ret="data-translator_id")
+        div = div[0]
 
-        # transform flag image into title suffix
-        title_items = common.parseDOM(div, 'li')
-        for index, title in enumerate(title_items):
-            images = common.parseDOM(title, 'img', ret='title')
-            for img in images:
+        # translator id/title live on the <li> for some titles, on a nested <a> for others
+        titles = common.parseDOM(div, 'li', ret='title')
+        ids = common.parseDOM(div, 'li', ret='data-translator_id')
+        directors = common.parseDOM(div, 'li', ret='data-director')
+        if not ids:
+            titles = common.parseDOM(div, 'a', ret='title')
+            ids = common.parseDOM(div, 'a', ret='data-translator_id')
+            directors = common.parseDOM(div, 'a', ret='data-director')
+
+        # append flag/quality image hints (e.g. original-audio marker) to the titles
+        for index, block in enumerate(common.parseDOM(div, 'li')):
+            if index >= len(titles):
+                break
+            for img in common.parseDOM(block, 'img', ret='title'):
                 titles[index] += f' ({img})'
 
-        if len(titles) > 1:
-            dialog = xbmcgui.Dialog()
-            index_ = dialog.select(self.language(30006), titles)
-            if int(index_) < 0:
-                index_ = 0
-        else:
+        # the site sometimes lists every translator twice — drop repeats, keep order
+        seen = set()
+        unique_titles, unique_ids, unique_directors = [], [], []
+        for index, translator_id in enumerate(ids):
+            if translator_id in seen:
+                continue
+            seen.add(translator_id)
+            unique_ids.append(translator_id)
+            unique_titles.append(titles[index] if index < len(titles) else translator_id)
+            if directors and index < len(directors):
+                unique_directors.append(directors[index])
+        titles, ids, directors = unique_titles, unique_ids, unique_directors
+
+        # nothing to choose from — keep the active translator as is
+        if len(ids) <= 1:
+            return tv_show, idt, None
+
+        index_ = xbmcgui.Dialog().select(self.language(30006), titles)
+        if index_ < 0:
             index_ = 0
         idt = ids[index_]
 
@@ -324,9 +380,8 @@ class HdrezkaTV:
             "translator_id": idt,
             "action": action
         }
-        is_director = common.parseDOM(div, 'li', ret='data-director')
-        if is_director:
-            data['is_director'] = is_director[index_]
+        if directors and index_ < len(directors):
+            data['is_director'] = directors[index_]
 
         headers = {
             "Host": self.domain,
@@ -335,14 +390,17 @@ class HdrezkaTV:
             "User-Agent": USER_AGENT,
             "X-Requested-With": "XMLHttpRequest"
         }
-        response = self.make_response('POST', "/ajax/get_cdn_series/", data=data, headers=headers).json()
+        response = self.request_cdn_series(data, headers)
 
         subtitles = None
         if action == "get_movie":
+            if 'url' not in response:
+                helpers.log(f'select_translator get_movie fault: {response}')
+                return tv_show, idt, None
             playlist = [response["url"]]
             subtitles = helpers.get_subtitles(response)
         else:
-            episodes = response["episodes"]
+            episodes = response.get("episodes", "")
             playlist = common.parseDOM(episodes, "ul", attrs={"class": "b-simple_episodes__list clearfix"})
         return playlist, idt, subtitles
 
@@ -371,12 +429,21 @@ class HdrezkaTV:
         subtitles = None
         tv_show = common.parseDOM(response.text, "div", attrs={"id": "simple-episodes-tabs"})
         if tv_show:
-            if self.translator == "select":
-                tv_show, idt, subtitles = self.select_translator(content, tv_show, post_id, uri, idt, "get_episodes")
-            titles = common.parseDOM(tv_show, "li")
-            ids = common.parseDOM(tv_show, "li", ret='data-id')
-            seasons = common.parseDOM(tv_show, "li", ret='data-season_id')
-            episodes = common.parseDOM(tv_show, "li", ret='data-episode_id')
+            # offer a translator choice (a modal pops up when there is more than one)
+            tv_show, idt, subtitles = self.select_translator(content, tv_show, post_id, uri, idt, "get_episodes")
+            # HDRezka serves episode items either as <a> or <li> tags depending on the show;
+            # attrs are intentionally omitted since exact-match class filtering (e.g. via the
+            # xbmc.helpers parseDOM) would drop the currently active episode, whose class has
+            # an extra " active" suffix.
+            titles = common.parseDOM(tv_show, "a")
+            ids = common.parseDOM(tv_show, "a", ret='data-id')
+            seasons = common.parseDOM(tv_show, "a", ret='data-season_id')
+            episodes = common.parseDOM(tv_show, "a", ret='data-episode_id')
+            if not titles:
+                titles = common.parseDOM(tv_show, "li")
+                ids = common.parseDOM(tv_show, "li", ret='data-id')
+                seasons = common.parseDOM(tv_show, "li", ret='data-season_id')
+                episodes = common.parseDOM(tv_show, "li", ret='data-episode_id')
 
             for i, title_ in enumerate(titles):
                 title_ = f"{title_} ({self.language(30005)} {seasons[i]})"
@@ -400,36 +467,57 @@ class HdrezkaTV:
                 xbmcplugin.addDirectoryItem(self.handle, item_uri, item, True if self.quality == 'select' else False)
         else:
             content = [response.text]
-            if self.translator == "select":
-                content, idt, subtitles = self.select_translator(content[0], content, post_id, uri, idt, "get_movie")
-                if subtitles is None:
-                    # when action == get_movie, None is returned only when some exception occurs,
-                    # so we set the streams_block to default
-                    streams_block = re.search(r'"streams":"([^"]+)', response.text).group(1)
-                else:
-                    # success, get selected translator streams
-                    streams_block = content[0]
-            else:
-                # use default streams_block if translator is not in "select"
+            content, idt, subtitles = self.select_translator(content[0], content, post_id, uri, idt, "get_movie")
+            if subtitles is None:
+                # no translator was picked (single translator or failure) — use the
+                # streams already embedded in the page for the active translator
                 streams_block = re.search(r'"streams":"([^"]+)', response.text).group(1)
+            else:
+                # success, get selected translator streams
+                streams_block = content[0]
             links = parse_streams(streams_block)
             self.select_quality(links, title, image, subtitles)
 
         xbmcplugin.setContent(self.handle, 'episodes')
         xbmcplugin.endOfDirectory(self.handle, True)
 
+    def _info_cache_key(self, post_id):
+        return f'info:{self.domain}:{post_id}'
+
+    def prefetch_item_infos(self, post_ids):
+        # First open of a listing needs one info request per item; fetch the
+        # uncached ones concurrently instead of serially, then store them.
+        if not self.show_description:
+            return
+        missing = [pid for pid in dict.fromkeys(post_ids)
+                   if pid and self.cache.get(self._info_cache_key(pid)) is None]
+        if len(missing) < 2:
+            return
+        with ThreadPoolExecutor(max_workers=min(INFO_PREFETCH_WORKERS, len(missing))) as pool:
+            fetched = list(pool.map(lambda pid: (pid, self._fetch_item_info(pid)), missing))
+        for pid, info in fetched:
+            self.cache.set(self._info_cache_key(pid), info, CACHE_TTL_INFO)
+
     def get_item_additional_info(self, post_id):
-        additional = {
-            'rating': {
-                'site': '',
-                'imdb': '',
-                'kp': ''
-            },
+        if not self.show_description:
+            return self._empty_item_info()
+        cached = self.cache.get(self._info_cache_key(post_id))
+        if cached is not None:
+            return cached
+        info = self._fetch_item_info(post_id)
+        self.cache.set(self._info_cache_key(post_id), info, CACHE_TTL_INFO)
+        return info
+
+    @staticmethod
+    def _empty_item_info():
+        return {
+            'rating': {'site': '', 'imdb': '', 'kp': ''},
             'age_limit': '',
             'description': ''
         }
-        if not self.show_description:
-            return additional
+
+    def _fetch_item_info(self, post_id):
+        additional = self._empty_item_info()
 
         response = self.make_response('POST', '/engine/ajax/quick_content.php', data={
             "id": post_id,
@@ -518,6 +606,7 @@ class HdrezkaTV:
         titles = common.parseDOM(link_containers, "a")
         country_years = common.parseDOM(link_containers, "div")
 
+        self.prefetch_item_infos(post_ids)
         for i, name in enumerate(titles):
             info = self.get_item_additional_info(post_ids[i])
             title = helpers.built_title(name, country_years[i], **info)
@@ -569,7 +658,11 @@ class HdrezkaTV:
             "User-Agent": USER_AGENT,
             "X-Requested-With": "XMLHttpRequest"
         }
-        response = self.make_response('POST', "/ajax/get_cdn_series/", data=data, headers=headers).json()
+        response = self.request_cdn_series(data, headers)
+        if 'url' not in response:
+            helpers.log(f'fault get_stream response: {response}')
+            xbmcgui.Dialog().notification(self.addon.getAddonInfo('name'), response.get('message') or self.language(30013))
+            return
         data = response["url"]
         subtitles = helpers.get_subtitles(response)
         links = parse_streams(data)
