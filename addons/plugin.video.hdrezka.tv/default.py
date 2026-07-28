@@ -370,9 +370,19 @@ class HdrezkaTV:
         if len(ids) <= 1:
             return tv_show, idt, None
 
-        index_ = xbmcgui.Dialog().select(self.language(30006), titles)
-        if index_ < 0:
-            index_ = 0
+        # remember the pick per title for this Kodi session, so returning to the
+        # episode list (Kodi rebuilds it when you stop playback) doesn't pop the
+        # translator dialog again
+        memo_key = f'hdrezka.translator.{url}'
+        window = xbmcgui.Window(10000)
+        remembered = window.getProperty(memo_key)
+        if remembered and remembered in ids:
+            index_ = ids.index(remembered)
+        else:
+            index_ = xbmcgui.Dialog().select(self.language(30006), titles)
+            if index_ < 0:
+                index_ = 0
+            window.setProperty(memo_key, ids[index_])
         idt = ids[index_]
 
         data = {
