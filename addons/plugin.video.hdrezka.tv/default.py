@@ -482,15 +482,15 @@ class HdrezkaTV:
                     item.setProperty('IsPlayable', 'true')
                 xbmcplugin.addDirectoryItem(self.handle, item_uri, item, True if self.quality == 'select' else False)
         else:
-            content = [response.text]
-            content, idt, subtitles = self.select_translator(content[0], content, post_id, uri, idt, "get_movie", is_refresh)
-            if subtitles is None:
-                # no translator was picked (single translator or failure) — use the
-                # streams already embedded in the page for the active translator
-                streams_block = re.search(r'"streams":"([^"]+)', response.text).group(1)
+            # returns the picked translator's streams, or None when nothing was picked
+            # (single translator / failure). Don't key this off subtitles — a translator
+            # can legitimately have no subtitles, which must not fall back to the default.
+            selected, idt, subtitles = self.select_translator(response.text, None, post_id, uri, idt, "get_movie", is_refresh)
+            if selected:
+                streams_block = selected[0]
             else:
-                # success, get selected translator streams
-                streams_block = content[0]
+                # use the streams already embedded in the page for the active translator
+                streams_block = re.search(r'"streams":"([^"]+)', response.text).group(1)
             links = parse_streams(streams_block)
             self.select_quality(links, title, image, subtitles)
 
